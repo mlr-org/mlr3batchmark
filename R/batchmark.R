@@ -59,7 +59,7 @@ batchmark = function(design, store_models = FALSE, reg = batchtools::getDefaultR
     batchtools::addAlgorithm("run_learner", fun = run_learner, reg = reg)
   }
 
-  # set hashes
+  # set hashes and metadata
   set(design, j = "task_hash", value = map_chr(design$task, "hash"))
   set(design, j = "learner_hash", value = map_chr(design$learner, "hash"))
   set(design, j = "resampling_hash", value = map_chr(design$resampling, "hash"))
@@ -75,64 +75,106 @@ batchmark = function(design, store_models = FALSE, reg = batchtools::getDefaultR
       by = c("learner_hash", "task_hash", "resampling_hash")
     ]
   }
-  design[, "param_values_hash" := map(get("param_values"), calculate_hash)]
+  set(design, j = "param_values_hash", value = map_chr(design$param_values, calculate_hash))
+  set(design, j = "task_id", value = map_chr(design$task, "id"))
+  set(design, j = "learner_id", value = map_chr(design$learner, "id"))
+  set(design, j = "resampling_id", value = map_chr(design$resampling, "id"))
+  set(design, j = "iters", value = map_int(design$resampling, "iters"))
 
-  # group per problem to speed up addExperiments()
-  design[, "group" := .GRP, by = c("task_hash", "resampling_hash")]
+  # register missing problems
+  new_tasks = which(!duplicated(design$task_hash) & design$task_hash %nin% reg$problems)
+  for (i in new_tasks) {
+    batchtools::addProblem(design$task_hash[i], data = design$task[[i]], reg = reg)
+  }
 
-  groups = unique(design$group)
-  ids = vector("list", length(groups))
+  # export missing resamplings, learners, and param values in a single batch
   exports = batchtools::batchExport(reg = reg)$name
+  new_resamplings = which(!duplicated(design$resampling_hash) & design$resampling_hash %nin% exports)
+  new_learners = which(!duplicated(design$learner_hash) & design$learner_hash %nin% exports)
+  new_param_values = which(!duplicated(design$param_values_hash) & design$param_values_hash %nin% exports)
 
-  for (g in groups) {
-    tab = design[list(g), on = "group"]
+  to_export = c(
+    set_names(design$resampling[new_resamplings], design$resampling_hash[new_resamplings]),
+    set_names(design$learner[new_learners], design$learner_hash[new_learners]),
+    set_names(design$param_values[new_param_values], design$param_values_hash[new_param_values])
+  )
+  if (length(to_export) > 0L) {
+    to_export = to_export[!duplicated(names(to_export))]
+    batchtools::batchExport(export = to_export, reg = reg)
+  }
 
-    task = tab$task[[1L]]
-    task_hash = tab$task_hash[1L]
-    if (task_hash %nin% reg$problems) {
-      batchtools::addProblem(task_hash, data = task, reg = reg)
-    }
-
-    resampling = tab$resampling[[1L]]
-    resampling_hash = tab$resampling_hash[1L]
-    if (resampling_hash %nin% exports) {
-      batchtools::batchExport(export = set_names(list(resampling), resampling_hash), reg = reg)
-      exports = c(exports, resampling_hash)
-    }
-
-    learner_hashes = tab$learner_hash
-    for (i in which(learner_hashes %nin% exports)) {
-      batchtools::batchExport(export = set_names(list(tab$learner[[i]]), learner_hashes[i]), reg = reg)
-      exports = c(exports, learner_hashes[i])
-    }
-
-    param_values_hashes = tab$param_values_hash
-    for (i in which(param_values_hashes %nin% exports)) {
-      batchtools::batchExport(export = set_names(list(tab$param_values[[i]]), param_values_hashes[i]), reg = reg)
-      exports = c(exports, param_values_hashes[i])
-    }
-
-    prob_design = data.table(
-      task_hash = task_hash,
-      task_id = task$id,
-      resampling_hash = resampling_hash,
-      resampling_id = resampling$id
-    )
-
-    algo_design = data.table(
-      learner_hash = learner_hashes,
-      learner_id = map_chr(tab$learner, "id"),
-      param_values_hash = param_values_hashes,
+  make_algo_design = function(tab) {
+    data.table(
+      learner_hash = tab$learner_hash,
+      learner_id = tab$learner_id,
+      param_values_hash = tab$param_values_hash,
       store_models = store_models,
       renv_project = renv_project
     )
+  }
 
-    ids[[g]] = batchtools::addExperiments(
-      prob.designs = set_names(list(prob_design), task_hash),
+  # group by (task_hash, resampling_hash) and compute canonical algorithm signature per problem group
+  design[, "prob_group" := .GRP, by = c("task_hash", "resampling_hash")]
+  set(design, j = "algo_pair", value = paste(design$learner_hash, design$param_values_hash, sep = ":"))
+
+  prob_meta = design[,
+    list(
+      task_hash = get("task_hash")[1L],
+      task_id = get("task_id")[1L],
+      resampling_hash = get("resampling_hash")[1L],
+      resampling_id = get("resampling_id")[1L],
+      iters = get("iters")[1L],
+      algo_key = paste(sort(get("algo_pair")), collapse = "\n")
+    ),
+    by = "prob_group"
+  ]
+
+  # batch problem groups sharing the same algorithm design into crossprod calls;
+  # merge remaining singleton problem groups that share (task_hash, iters) via bind
+  prob_meta[, "algo_count" := .N, by = "algo_key"]
+  crossprod_meta = prob_meta[get("algo_count") > 1L]
+  singleton_meta = prob_meta[get("algo_count") == 1L]
+  if (nrow(singleton_meta) > 0L) {
+    singleton_meta[, "task_iters_count" := .N, by = c("task_hash", "iters")]
+    crossprod_meta = rbind(crossprod_meta, singleton_meta[get("task_iters_count") == 1L], fill = TRUE)
+    bind_meta = singleton_meta[get("task_iters_count") > 1L]
+  } else {
+    bind_meta = singleton_meta
+  }
+
+  ids = list()
+
+  for (ak in unique(crossprod_meta$algo_key)) {
+    sub_meta = crossprod_meta[list(ak), on = "algo_key"]
+    algo_design = make_algo_design(design[list(sub_meta$prob_group[1L]), on = "prob_group"])
+    ti_groups = split(sub_meta, by = c("task_hash", "iters"))
+    prob_designs = map(ti_groups, function(x) x[, c("task_hash", "task_id", "resampling_hash", "resampling_id")])
+    names(prob_designs) = map_chr(ti_groups, function(x) x$task_hash[1L])
+    repls = map_int(ti_groups, function(x) x$iters[1L])
+
+    ids[[length(ids) + 1L]] = batchtools::addExperiments(
+      prob.designs = prob_designs,
       algo.designs = list(run_learner = algo_design),
-      repls = resampling$iters,
+      repls = repls,
+      combine = "crossprod",
       reg = reg
     )
+  }
+
+  if (nrow(bind_meta) > 0L) {
+    for (ti_group in split(bind_meta, by = c("task_hash", "iters"))) {
+      tab = design[list(ti_group$prob_group), on = "prob_group"]
+      prob_design = tab[, c("task_hash", "task_id", "resampling_hash", "resampling_id")]
+      algo_design = make_algo_design(tab)
+
+      ids[[length(ids) + 1L]] = batchtools::addExperiments(
+        prob.designs = set_names(list(prob_design), ti_group$task_hash[1L]),
+        algo.designs = list(run_learner = algo_design),
+        repls = ti_group$iters[1L],
+        combine = "bind",
+        reg = reg
+      )
+    }
   }
 
   # name jobs belonging to the same resampling with a unique identifier
